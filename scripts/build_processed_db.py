@@ -41,6 +41,9 @@ def main() -> int:
 
     DB_FILE.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_FILE)
+    # One transaction, so readers never see a half-built table and a run
+    # without any usable source leaves the published table as it was.
+    conn.execute("BEGIN IMMEDIATE")
     conn.execute("DROP TABLE IF EXISTS spending")
     conn.execute(SCHEMA)
 
@@ -79,16 +82,22 @@ def main() -> int:
         )
         coverage.append((source["id"], "ok", len(rows)))
 
-    conn.commit()
+    any_ok = any(status == "ok" for _, status, _ in coverage)
+    if any_ok:
+        conn.commit()
+    else:
+        conn.rollback()
+        print("No usable source: kept the existing table.")
 
     print(f"{'source':<30}{'status':<15}{'rows'}")
     for source_id, status, row_count in coverage:
         print(f"{source_id:<30}{status:<15}{row_count}")
 
-    total = conn.execute("SELECT COUNT(*), SUM(amount_aud) FROM spending").fetchone()
-    print(f"\nTotal rows: {total[0]:,}  |  Total amount_aud: ${total[1]:,.2f}" if total[0] else "\nNo rows written.")
+    if any_ok:
+        total = conn.execute("SELECT COUNT(*), SUM(amount_aud) FROM spending").fetchone()
+        print(f"\nTotal rows: {total[0]:,}  |  Total amount_aud: ${total[1]:,.2f}" if total[0] else "\nNo rows written.")
     conn.close()
-    return 0 if any(status == "ok" for _, status, _ in coverage) else 1
+    return 0 if any_ok else 1
 
 
 if __name__ == "__main__":
