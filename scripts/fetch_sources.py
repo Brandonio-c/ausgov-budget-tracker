@@ -2,8 +2,9 @@
 
 Discovers the current resource URL for each source via data.gov.au's CKAN API
 (package_show), then downloads it. On failure (dead link, WAF challenge, timeout)
-the source is skipped with a warning and a fetch_failed sidecar is written -
-the run continues and no data is fabricated for that source.
+the source is skipped with a warning and the run continues. If an earlier fetch
+succeeded, its file and sidecar stay in use and the sidecar records the failed
+attempt; otherwise a fetch_failed sidecar is written. No data is fabricated.
 """
 import json
 import sys
@@ -86,8 +87,18 @@ def fetch_one(source: dict) -> dict:
         meta["reason"] = f"{type(exc).__name__}: {exc}"
         print(f"[SKIP] {source['id']}: {meta['reason']}")
 
-    meta_file.write_text(json.dumps(meta, indent=2))
+    meta_file.write_text(json.dumps(keep_last_good(meta, meta_file, dest_file), indent=2))
     return meta
+
+
+def keep_last_good(meta: dict, meta_file: Path, raw_file: Path) -> dict:
+    """Return the sidecar to store: a failed fetch must not discard the last good one."""
+    if meta["status"] == "ok" or not (meta_file.exists() and raw_file.exists()):
+        return meta
+    previous = json.loads(meta_file.read_text())
+    if previous.get("status") != "ok":
+        return meta
+    return {**previous, "last_failed_attempt": {"at": meta["retrieved_at"], "reason": meta["reason"]}}
 
 
 def main() -> int:
