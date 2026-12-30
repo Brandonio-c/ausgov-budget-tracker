@@ -27,7 +27,6 @@ services:
       - ./data/raw:/app/data/raw:ro
       - ./data/facts.db:/app/data/facts.db:ro
       - ./data/search.db:/app/data/search.db:ro
-      - ./data/fastembed-cache:/root/.cache/fastembed:ro
       - ./config:/app/config:ro
     ports:
       - "127.0.0.1:8010:8010"

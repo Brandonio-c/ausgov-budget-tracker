@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-import math
 import os
 import re
 import sqlite3
-import struct
+from contextlib import closing
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
+
+import numpy as np
 
 DEFAULT_SEARCH_DB = Path(__file__).resolve().parent.parent.parent / "data" / "search.db"
 SEARCH_DB_FILE = Path(os.environ.get("SEARCH_DB_PATH", DEFAULT_SEARCH_DB))
@@ -36,23 +37,20 @@ def _meta(conn: sqlite3.Connection, key: str) -> str | None:
     return row["value"] if row else None
 
 
-def _unpack_f32(blob: bytes, dim: int) -> list[float]:
-    return list(struct.unpack(f"{dim}f", blob))
-
-
-def _cosine(a: list[float], b: list[float]) -> float:
-    if not a or not b or len(a) != len(b):
-        return 0.0
-    dot = 0.0
-    na = 0.0
-    nb = 0.0
-    for x, y in zip(a, b):
-        dot += x * y
-        na += x * x
-        nb += y * y
-    if na <= 0 or nb <= 0:
-        return 0.0
-    return dot / math.sqrt(na * nb)
+def _closest(
+    qvec: list[float], rows: list[sqlite3.Row], limit: int
+) -> list[tuple[float, sqlite3.Row]]:
+    """Return the `limit` rows whose vector is closest to `qvec` (cosine), best first."""
+    q = np.asarray(qvec, dtype=np.float64)
+    rows = [r for r in rows if int(r["dim"]) == len(q)]
+    if not rows:
+        return []
+    vectors = np.frombuffer(b"".join(r["vector"] for r in rows), dtype=np.float32)
+    vectors = vectors.reshape(len(rows), len(q)).astype(np.float64)
+    norms = np.linalg.norm(vectors, axis=1) * np.linalg.norm(q)
+    scores = np.divide(vectors @ q, norms, out=np.zeros(len(rows)), where=norms > 0)
+    best = np.argsort(-scores, kind="stable")[:limit]
+    return [(float(scores[i]), rows[i]) for i in best]
 
 
 @lru_cache(maxsize=1)
@@ -60,6 +58,16 @@ def _embedding_model(model_name: str):
     from fastembed import TextEmbedding
 
     return TextEmbedding(model_name=model_name)
+
+
+def warm_up() -> None:
+    """Load the embedding model, so the first visitor does not wait for it."""
+    if not search_db_available():
+        return
+    with closing(get_search_connection()) as conn:
+        model_name = _meta(conn, "embed_model")
+    if model_name:
+        embed_query("warm up", model_name)
 
 
 def embed_query(text: str, model_name: str) -> list[float] | None:
@@ -268,29 +276,27 @@ def search_spending_semantic(
         JOIN category_embeddings e ON e.vocab_id = v.id
         """
     ).fetchall()
-    scored: list[tuple[float, sqlite3.Row]] = []
-    for r in rows:
-        vec = _unpack_f32(r["vector"], int(r["dim"]))
-        scored.append((_cosine(qvec, vec), r))
-    scored.sort(key=lambda x: x[0], reverse=True)
+    scored = [(score, r) for score, r in _closest(qvec, rows, limit) if score >= 0.35]
+
+    # fact_id is not indexed in the FTS table, so read all details in one scan.
+    fact_ids = sorted({int(r["sample_fact_id"]) for _, r in scored if r["sample_fact_id"] is not None})
+    details: dict[int, sqlite3.Row] = {}
+    for d in conn.execute(
+        f"""
+        SELECT fact_id, node_name, source_title, jurisdiction, level,
+               financial_year, measure_type, accounting_basis, estimate_status,
+               amount_aud, compatibility_group
+        FROM spending_fts WHERE fact_id IN ({",".join("?" * len(fact_ids))})
+        """,
+        fact_ids,
+    ):
+        details.setdefault(int(d["fact_id"]), d)
 
     out = []
-    for score, r in scored[:limit]:
-        if score < 0.35:
-            continue
+    for score, r in scored:
         fact_id = int(r["sample_fact_id"]) if r["sample_fact_id"] is not None else None
         # Enrich from spending_fts if possible
-        detail = None
-        if fact_id is not None:
-            detail = conn.execute(
-                """
-                SELECT fact_id, node_name, source_title, jurisdiction, level,
-                       financial_year, measure_type, accounting_basis, estimate_status,
-                       amount_aud, compatibility_group
-                FROM spending_fts WHERE fact_id = ? LIMIT 1
-                """,
-                (fact_id,),
-            ).fetchone()
+        detail = details.get(fact_id) if fact_id is not None else None
         if detail:
             mode = _mode_for_group(detail["compatibility_group"])
             node_name = detail["node_name"] or r["label"]
@@ -420,14 +426,8 @@ def search_documents_semantic(
         JOIN doc_embeddings e ON e.chunk_id = c.id
         """
     ).fetchall()
-    scored: list[tuple[float, sqlite3.Row]] = []
-    for r in rows:
-        vec = _unpack_f32(r["vector"], int(r["dim"]))
-        scored.append((_cosine(qvec, vec), r))
-    scored.sort(key=lambda x: x[0], reverse=True)
-
     out = []
-    for score, r in scored[:limit]:
+    for score, r in _closest(qvec, rows, limit):
         if score < 0.28:
             continue
         out.append(_doc_hit(r, score=float(score), method="embedding", q=q))

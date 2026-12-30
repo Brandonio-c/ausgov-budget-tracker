@@ -1,12 +1,23 @@
 import os
+import threading
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from . import search_index
 from .routers import spending
 from .routers.v2 import router as v2_router
 
-app = FastAPI(title="AusGov Budget Tracker API")
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # In the background: health checks and other pages must not wait for it.
+    threading.Thread(target=search_index.warm_up, daemon=True).start()
+    yield
+
+
+app = FastAPI(title="AusGov Budget Tracker API", lifespan=lifespan)
 
 # Production default is the only origin allowed unless CORS_EXTRA_ORIGINS
 # adds more (comma-separated) - e.g. for local dev/E2E testing against
